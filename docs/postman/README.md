@@ -42,7 +42,7 @@ Confirme: `powershell -ExecutionPolicy Bypass -File scripts/smoke-test.ps1` — 
 ## 5. Cenários extras que valem demonstrar
 
 - **Concorrência 80/80** (obrigatório do desafio): use o teste de integração —
-  `go test -tags=integration -race ./internal/adapters/inbound/httpapi/ -v` — ou o
+  `go test -tags=integration -race ./internal/wagering/adapters/httpapi/ -v` — ou o
   `scripts/smoke-test.ps1`, que cobre o cenário.
 - **Reversão antes da referência** (`PENDING_REFERENCE` → 202) e a retomada pelo
   worker: envie um `REFUND` com `referenceExternalTransactionId` inexistente

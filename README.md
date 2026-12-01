@@ -257,7 +257,7 @@ apenas devolvido na chamada seguinte.
 
 ## Códigos de falha
 
-Estáveis e documentados (definidos em [`internal/domain/transaction/failure.go`](internal/domain/transaction/failure.go)):
+Estáveis e documentados (definidos em [`internal/wagering/domain/transaction/failure.go`](internal/wagering/domain/transaction/failure.go)):
 
 | `failureCode` | Corrigível? | Quando ocorre |
 |---|---|---|
@@ -292,10 +292,10 @@ go vet ./...
 gofmt -l .
 
 # Integração: PostgreSQL REAL (usa o container do compose)
-go test -tags=integration ./internal/adapters/outbound/postgres/ -v
+go test -tags=integration ./internal/wagering/adapters/postgres/ -v
 
 # Bateria de concorrência: HTTP real + Postgres real, com -race
-go test -tags=integration -race ./internal/adapters/inbound/httpapi/ -v
+go test -tags=integration -race ./internal/wagering/adapters/httpapi/ -v
 
 # Tudo de uma vez
 go vet -tags=integration ./...
@@ -319,10 +319,10 @@ dentro de um container `golang`, sem toolchain local.
 
 | Suíte | Cobre |
 |---|---|
-| `internal/domain/...` | Money (parsing, escala, overflow, moedas), invariantes da carteira, máquina de estados, regras dos 5 tipos, ledger (cadeia de saldo), eventos |
-| `internal/application/usecase` | Autorização, idempotência/replay/conflito, reversões, `PENDING_REFERENCE`, cursor, reconciliação, relay e worker de referências (com fakes) |
-| `.../postgres` (integração) | Constraints, `FOR UPDATE`, atomicidade, ledger append-only (trigger), inbox, lease do outbox, rollback em erro e em panic |
-| `.../httpapi` (integração) | **Concorrência**: 50 envios duplicados em paralelo, disputa 80/80 sobre 100, carteiras distintas em paralelo, consistência ledger × saldo |
+| `internal/shared/money`, `internal/wallet/domain`, `internal/wagering/domain/...` | Money (parsing, escala, overflow, moedas), invariantes da carteira, máquina de estados, regras dos 5 tipos, ledger (cadeia de saldo), eventos |
+| `internal/wagering/usecases` | Autorização, idempotência/replay/conflito, reversões, `PENDING_REFERENCE`, cursor, reconciliação, relay e worker de referências (com fakes) |
+| `.../adapters/postgres` (integração) | Constraints, `FOR UPDATE`, atomicidade, ledger append-only (trigger), inbox, lease do outbox, rollback em erro e em panic |
+| `.../adapters/httpapi` (integração) | **Concorrência**: 50 envios duplicados em paralelo, disputa 80/80 sobre 100, carteiras distintas em paralelo, consistência ledger × saldo |
 
 ---
 
@@ -368,12 +368,11 @@ cmd/                     Binários: api e worker
 deploy/                  Provisionamento (Keycloak realm, init das filas SQS)
 docs/                    ARCHITECTURE.md (decisões/ADRs); postman/ (coleção de testes)
 internal/
-  domain/                Regras puras: money, wallet, transaction, ledger, event
-  application/           ports (contratos) e usecase (orquestração)
-  adapters/
-    inbound/             httpapi (API + middlewares), sqsworker (consumidor SQS)
-    outbound/            postgres, sqs (publisher), keycloak (JWKS)
-  platform/              config, clock, idgen, metrics, observability, awsclient
+  wallet/                Feature carteira: domain (agregado Wallet), ports e adapters/postgres
+  wagering/              Feature de apostas: domain (transaction, ledger, event), usecases,
+                         ports e adapters (httpapi, sqsworker, sqs, postgres)
+  shared/                Transversal: money (kernel), database (pool + tradução de erros),
+                         security (JWT/JWKS), config, clock, idgen, metrics, observability
   bootstrap/             Wiring do Fx (o composition root)
 migrations/              Schema versionado (golang-migrate)
 scripts/                 smoke-test.ps1 (verificação ponta a ponta)

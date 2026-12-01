@@ -11,7 +11,7 @@ import (
 	"time"
 
 	"github.com/davidemoraesrego/backend-challenge-go/internal/bootstrap"
-	"github.com/davidemoraesrego/backend-challenge-go/internal/platform/config"
+	"github.com/davidemoraesrego/backend-challenge-go/internal/shared/config"
 )
 
 const startTimeout = 30 * time.Second

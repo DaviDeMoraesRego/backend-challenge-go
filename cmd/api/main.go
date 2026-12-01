@@ -12,7 +12,7 @@ import (
 	"time"
 
 	"github.com/davidemoraesrego/backend-challenge-go/internal/bootstrap"
-	"github.com/davidemoraesrego/backend-challenge-go/internal/platform/config"
+	"github.com/davidemoraesrego/backend-challenge-go/internal/shared/config"
 )
 
 // startTimeout: prazo para a aplicação subir (validar config, conectar, checar).

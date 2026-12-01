@@ -13,18 +13,18 @@ registrada como **ADR** (Architecture Decision Record), no formato
 
 ```
                 ┌──────────────────────────────────────────┐
-   HTTP ────────►  adapters/inbound/httpapi                 │
+   HTTP ────────►  wagering/adapters/httpapi                │
                 │    (middlewares: recover, correlation,    │
                 │     log, metrics, auth/JWKS)              │
                 └───────────────────┬──────────────────────┘
                                     │ chama PORTAS INBOUND
                 ┌───────────────────▼──────────────────────┐
-   SQS  ────────►  adapters/inbound/sqsworker                │
+   SQS  ────────►  wagering/adapters/sqsworker               │
                 │    (long polling, inbox, decisão de DLQ)  │
                 └───────────────────┬──────────────────────┘
                                     │
         ┌───────────────────────────▼────────────────────────────┐
-        │  application/usecase                                    │
+        │  wagering/usecases                                      │
         │    PlaceWagerOperation · OpenWallet · ReconcileWallet   │
         │    RelayOutbox · ResolvePendingReferences               │
         └───────────────────────────┬────────────────────────────┘
@@ -35,13 +35,90 @@ registrada como **ADR** (Architecture Decision Record), no formato
         └───────────────────────────┬────────────────────────────┘
                                     │ implementadas por
         ┌───────────────────────────▼────────────────────────────┐
-        │  adapters/outbound: postgres · sqs · keycloak          │
+        │  adapters: postgres · sqs · security                   │
         └────────────────────────────────────────────────────────┘
 ```
 
 **API** e **worker** são binários separados (`cmd/api`, `cmd/worker`) com o mesmo
 núcleo. O worker roda três laços: consumidor SQS, relay do outbox e worker de
 referências pendentes.
+
+### Organização por features (vertical slices)
+
+As camadas do diagrama acima continuam valendo, mas cada contexto de negócio tem as
+suas: não existe mais `/domain`, `/ports`, `/adapters` globais na raiz — existe um
+pacote por feature, com `domain`, `ports`, `usecases` e `adapters` próprios.
+
+```
+internal/
+  shared/                     Transversal (sem dependência de feature)
+    money/                    Value objects monetários (kernel compartilhado)
+    database/                 Pool pgx + tradução de SQLSTATE -> sentinelas de erro
+    security/                 Validador JWT/JWKS (RS256 fixado)
+    ports/                    Identidade/escopo, Clock, IDGenerator, taxonomia de erros
+    config/ clock/ idgen/ metrics/ observability/ awsclient/
+  wallet/                     Contexto "carteira" (agregado base)
+    domain/                   Wallet (invariantes de saldo e versão)
+    ports/                    WalletRepository, GetWallet, GetWalletLedger, ReconcileWallet
+    adapters/postgres/        Repositório da carteira (SELECT ... FOR UPDATE)
+  wagering/                   Contexto "aposta" (transação, ledger, mensageria)
+    domain/transaction/       Máquina de estados, tipos, falhas, payload
+    domain/ledger/            Lançamentos append-only
+    domain/event/             Eventos de domínio + envelope
+    ports/                    Casos de uso, repositórios, TxScope/UoW, EventPublisher
+    usecases/                 Orquestração (operação, reversal, outbox, worker, queries)
+    adapters/httpapi/         API HTTP + middlewares
+    adapters/sqsworker/       Consumidor SQS (inbox/DLQ)
+    adapters/sqs/             Publisher de eventos
+    adapters/postgres/        Transação, ledger, inbox, outbox e UnitOfWork
+  bootstrap/                  Composition root (Fx): único lugar que conhece todos
+```
+
+**Regras de dependência** (garantidas pelo compilador, não por convenção):
+
+| De | Para | Por quê |
+|---|---|---|
+| `wagering/*` | `wallet/*` e `shared/*` | A transação referencia `wallet.ID`/`PlayerID`; a carteira é o agregado base |
+| `wallet/*` | `shared/*` | A carteira não conhece apostas |
+| `shared/*` | ninguém | Kernel sem dependência de feature (evita ciclo) |
+| `bootstrap` | tudo | Único ponto de wiring |
+
+`identity` (Scope/Principal), `Clock`, `IDGenerator` e os sentinelas de erro vivem em
+`shared/ports`. Os pacotes `wallet/ports` e `wagering/ports` **reexportam** esses
+símbolos por alias de tipo e as mesmas variáveis de erro — assim cada feature fala só
+com o seu pacote de portas, sem duplicar tipo (o que quebraria `errors.Is` e as
+assinaturas entre camadas) e sem criar importação circular.
+
+O `TxScope` (saldo + ledger + inbox + outbox na mesma transação SQL) é o contrato do
+contexto `wagering`: é ele que define quais repositórios existem dentro de uma
+transação. Por isso os casos de uso que atravessam carteira e ledger (abertura,
+extrato, reconciliação) ficam em `wagering/usecases` — eles são orquestração do
+núcleo, ainda que operem sobre o agregado `Wallet`.
+
+### Granularidade de arquivos (SRP no nível de arquivo)
+
+Regra adotada: **um arquivo, uma razão para mudar**. A heurística de 50–150 linhas é
+sinal de coesão, não meta: acima disso o arquivo precisa justificar a própria coesão.
+O refactor manteve todos os arquivos no mesmo pacote (sem novas APIs exportadas, sem
+ciclos), apenas reorganizando responsabilidades.
+
+| Pacote | De-para aplicado |
+|---|---|
+| `wagering/usecases` | `place_operation.go` → orquestração; `place_operation_parse.go` (entrada estrita), `place_operation_scope.go` (transação), `place_operation_inbox.go` (dedupe SQS), `place_operation_effects.go` (wallet/ledger/outbox), `place_operation_result.go` (rejeição e replay). `queries.go` → um arquivo por caso de uso (`get_wallet.go`, `get_wallet_ledger.go`, `get_wager_transaction.go`, `get_wager_transaction_by_external_id.go`, `reconcile_wallet.go`) + `queries_projection.go`, `queries_ids.go`, `wallet_authorization.go`. `resolve_pending_references*.go` separa rodada, aplicação e retry |
+| `adapters/httpapi` | um arquivo por handler (`handlers_wallet.go`, `handlers_wallet_get.go`, `handlers_wallet_ledger.go`, `handlers_wallet_reconcile.go`, `handlers_wagering.go`), `handlers_payload.go` (contrato JSON), `handlers_response.go` (helpers), `middleware_observability.go`, `middleware_auth.go`, `response.go`, `router.go` |
+| `adapters/postgres` | escrita, leitura e mapeamento separados: `transaction_repository.go` / `transaction_repository_reads.go` / `transaction_scan.go`; `ledger_repository.go` / `ledger_repository_reads.go` / `ledger_scan.go`; `outbox_repository.go` / `outbox_repository_writes.go` / `outbox_batch.go` |
+| `domain` | `transaction.go` (erros, agregado, opcionais) + `transaction_new.go`, `transaction_rehydrate.go`, `transaction_lifecycle.go`, `transaction_accessors.go`; `wallet.go` (identidades) + `wallet_movement.go`, `wallet_state.go`, `wallet_mutations.go` |
+| `shared` | `money.go` + `money_arith.go`, `money_format.go`, `money_checked.go`; `security/verifier.go` + `verifier_keys.go`, `verifier_jwks.go`; `database` (pool, querier, tradução de erros) |
+| `bootstrap` | um arquivo por módulo Fx: `providers.go` (observabilidade), `providers_postgres.go`, `providers_sqs.go`, `providers_security.go`, `providers_usecases.go`, `providers_http.go`, `apps.go` / `apps_workers.go` |
+| testes | por assunto (`transaction_kind_test.go`, `place_operation_idempotency_test.go`, `integration_outbox_test.go`, `concurrency_duplicates_test.go`…), fixtures em `main_test.go` e `harness_test.go`, um fake por porta (`fakes_wallet_test.go`, `fakes_outbox_test.go`…) |
+
+**Exceções documentadas** (coesão justifica o tamanho):
+
+- `wagering/domain/event/events.go` — catálogo de eventos de domínio (tipo + construtor por evento).
+- `wagering/domain/ledger/entry.go` — agregado append-only; as invariantes de cadeia de saldo ficam legíveis num só arquivo.
+- `wagering/usecases/apply_reversal.go` — uma única ação de negócio com suas regras.
+- Suítes de um único value object/agregado, em tabela de casos: `money_test.go`, `wallet_test.go`, `entry_test.go`, `events_test.go`, `transaction_new_test.go`, `integration_ledger_test.go`.
+- Fixtures compartilhados do pacote de teste: `main_test.go`, `harness_test.go`, `concurrency_integration_test.go`.
 
 ---
 
@@ -491,8 +568,8 @@ Ele é o exemplo perfeito de por que a bateria do §13 existe. Três observaçõ
 |---|---|---|
 | Unitários (domínio + casos de uso) | `go test ./...` | **87** testes, 6 pacotes, verdes |
 | Detector de races | `go test -race ./...` | verde |
-| Integração com PostgreSQL real | `go test -tags=integration ./internal/adapters/outbound/postgres/` | **15** testes verdes |
-| Concorrência (HTTP + banco reais) | `go test -tags=integration -race ./internal/adapters/inbound/httpapi/` | **4** testes verdes, sem data race |
+| Integração com PostgreSQL real | `go test -tags=integration ./internal/wagering/adapters/postgres/` | **15** testes verdes |
+| Concorrência (HTTP + banco reais) | `go test -tags=integration -race ./internal/wagering/adapters/httpapi/` | **4** testes verdes, sem data race |
 | Ponta a ponta (autenticação real) | `scripts/smoke-test.ps1` | **29** verificações, todas aprovadas |
-| Estabilidade da concorrência | `go test -tags=integration -race ./internal/adapters/inbound/httpapi/ -count=10` | **10 execuções consecutivas verdes** (após a correção do defeito #4) |
+| Estabilidade da concorrência | `go test -tags=integration -race ./internal/wagering/adapters/httpapi/ -count=10` | **10 execuções consecutivas verdes** (após a correção do defeito #4) |
 | Análise estática | `go vet -tags=integration ./...` · `gofmt -l .` | limpos |
